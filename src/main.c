@@ -1258,3 +1258,363 @@ cnet_method_valid(const char *method)
     return 0;
   for (index = 0; index < length; index++) {
     if (!cnet_is_token_char((unsigned char)method[index]))
+      return 0;
+  }
+  return 1;
+}
+
+static int
+cnet_send_request(cnet_transport *transport, const char *method,
+                  const cnet_url *url, const cnet_header *headers,
+                  size_t header_count, const void *body, size_t body_size)
+{
+  cnet_buffer request_headers = {0};
+  char line[CNET_MAX_HEADER_LINE + 256];
+  size_t index;
+  int length;
+  int result = CNET_ERROR;
+
+  length = snprintf(line, sizeof(line),
+    "%s %s HTTP/1.1\r\n"
+    "Host: %s\r\n"
+    "User-Agent: CNet/%s\r\n"
+    "Accept: */*\r\n"
+    "Connection: close\r\n"
+    "Content-Length: %zu\r\n",
+    method, url->target, url->host_header, CNET_VERSION, body_size);
+  if (length < 0 || (size_t)length >= sizeof(line) ||
+    cnet_buffer_append(&request_headers, line, (size_t)length,
+                           CNET_MAX_HEADER_SIZE) != CNET_OK)
+    goto done;
+
+  for (index = 0; index < header_count; index++) {
+    const char *name = headers[index].name;
+    const char *value = headers[index].value;
+
+    if (!cnet_valid_header_name(name) || !cnet_valid_header_value(value) ||
+      cnet_ascii_case_equal(name, "Host") ||
+      cnet_ascii_case_equal(name, "Connection") ||
+      cnet_ascii_case_equal(name, "Content-Length") ||
+      cnet_ascii_case_equal(name, "Transfer-Encoding")) {
+      cnet_set_error("Invalid or reserved HTTP request header");
+      goto done;
+    }
+
+    length = snprintf(line, sizeof(line), "%s: %s\r\n", name, value);
+    if (length < 0 || (size_t)length >= sizeof(line) ||
+      cnet_buffer_append(&request_headers, line, (size_t)length,
+                               CNET_MAX_HEADER_SIZE) != CNET_OK)
+      goto done;
+  }
+
+  if (cnet_buffer_append(&request_headers, "\r\n", 2,
+                           CNET_MAX_HEADER_SIZE) != CNET_OK)
+    goto done;
+  if (cnet_transport_write(transport, request_headers.data,
+                             request_headers.length) != CNET_OK)
+    goto done;
+  if (body_size != 0 &&
+    cnet_transport_write(transport, body, body_size) != CNET_OK)
+    goto done;
+  result = CNET_OK;
+
+done:
+  cnet_buffer_clear(&request_headers);
+  return result;
+}
+
+static int
+cnet_client_read_response(cnet_transport *transport, const char *method,
+                          cnet_response **response_out)
+{
+  cnet_reader reader;
+  cnet_response *response;
+  cnet_buffer body = {0};
+  size_t content_length = 0;
+  size_t header_bytes = 0;
+  int has_content_length = 0;
+  int chunked = 0;
+  int status = 0;
+  int no_body;
+  int result = CNET_ERROR;
+
+  memset(&reader, 0, sizeof(reader));
+  reader.transport = *transport;
+  response = (cnet_response *)calloc(1, sizeof(*response));
+  if (response == NULL)
+    return CNET_ERROR;
+
+  /* Ignore interim responses such as 100 Continue and 103 Early Hints. */
+  do {
+    cnet_headers_clear(&response->headers);
+    content_length = 0;
+    has_content_length = 0;
+    chunked = 0;
+    if (cnet_parse_http_headers(&reader, &status, &response->headers,
+        &content_length, &has_content_length, &chunked,
+        &header_bytes, 1) != CNET_OK)
+      goto done;
+  } while (status >= 100 && status < 200 && status != 101);
+
+  response->status = status;
+  no_body = cnet_ascii_case_equal(method, "HEAD") || status == 204 ||
+              status == 205 || status == 304 ||
+              (status >= 100 && status < 200);
+
+  if (cnet_read_http_body(&reader, &body, content_length,
+      has_content_length, chunked, CNET_MAX_BODY_SIZE, no_body) != CNET_OK)
+    goto done;
+  if (cnet_response_assign_body(response, &body) != CNET_OK)
+    goto done;
+
+  *response_out = response;
+  response = NULL;
+  result = CNET_OK;
+
+done:
+  (void)header_bytes;
+  cnet_buffer_clear(&body);
+  if (response != NULL) {
+    cnet_response_reset(response);
+    free(response);
+  }
+  if (result != CNET_OK && cnet_error_buffer[0] == '\0')
+    cnet_set_error("Malformed or incomplete HTTP response");
+  return result;
+}
+
+int CNET_CALL
+cnet_request_send_ex(const char *method, const char *url_text,
+                     const cnet_header *headers, size_t header_count,
+                     const void *body, size_t body_size, int timeout_ms,
+                     cnet_response **response_out)
+{
+  cnet_url url;
+  cnet_socket socket = CNET_INVALID_SOCKET;
+  SSL_CTX *context = NULL;
+  SSL *ssl = NULL;
+  cnet_transport transport;
+  int result = CNET_ERROR;
+
+  cnet_error_buffer[0] = '\0';
+  if (response_out == NULL || url_text == NULL ||
+    !cnet_method_valid(method) || (body == NULL && body_size != 0) ||
+    (headers == NULL && header_count != 0) ||
+    header_count > CNET_MAX_HEADERS) {
+    cnet_set_error("Invalid HTTP request arguments");
+    return CNET_ERROR;
+  }
+  *response_out = NULL;
+
+  {
+    size_t index;
+    for (index = 0; index < header_count; index++) {
+      const char *name = headers[index].name;
+      const char *value = headers[index].value;
+      if (!cnet_valid_header_name(name) ||
+        !cnet_valid_header_value(value) ||
+        cnet_ascii_case_equal(name, "Host") ||
+        cnet_ascii_case_equal(name, "Connection") ||
+        cnet_ascii_case_equal(name, "Content-Length") ||
+        cnet_ascii_case_equal(name, "Transfer-Encoding")) {
+        cnet_set_error("Invalid or reserved HTTP request header");
+        return CNET_ERROR;
+      }
+    }
+  }
+
+  if (body_size > CNET_MAX_BODY_SIZE) {
+    cnet_set_error("HTTP request body exceeds the 32 MiB limit");
+    return CNET_ERROR;
+  }
+  if (timeout_ms <= 0)
+    timeout_ms = CNET_DEFAULT_TIMEOUT_MS;
+  if (cnet_url_parse(url_text, &url) != CNET_OK) {
+    cnet_set_error("Invalid HTTP or HTTPS URL");
+    return CNET_ERROR;
+  }
+
+  socket = cnet_connect_host(url.host, url.port, timeout_ms);
+  if (socket == CNET_INVALID_SOCKET)
+    goto done;
+
+  if (url.secure && cnet_tls_client_create(socket, url.host, timeout_ms,
+      &context, &ssl) != CNET_OK)
+    goto done;
+
+  transport.socket = socket;
+  transport.ssl = ssl;
+  if (cnet_send_request(&transport, method, &url, headers, header_count,
+                          body, body_size) != CNET_OK)
+    goto done;
+
+  result = cnet_client_read_response(&transport, method, response_out);
+
+done:
+  if (ssl != NULL) {
+    (void)SSL_shutdown(ssl);
+    SSL_free(ssl);
+  }
+  if (context != NULL)
+    SSL_CTX_free(context);
+  if (socket != CNET_INVALID_SOCKET)
+    cnet_close_socket(socket);
+  return result;
+}
+
+int CNET_CALL
+cnet_request_send(const char *method, const char *url,
+                  const char *content_type, const void *body,
+                  size_t body_size, int timeout_ms,
+                  cnet_response **response_out)
+{
+  cnet_header header;
+
+  if (content_type == NULL)
+    return cnet_request_send_ex(method, url, NULL, 0, body, body_size,
+                  timeout_ms, response_out);
+
+  header.name = "Content-Type";
+  header.value = content_type;
+  return cnet_request_send_ex(method, url, &header, 1, body, body_size,
+                timeout_ms, response_out);
+}
+
+int CNET_CALL
+cnet_get(const char *url, int timeout_ms, cnet_response **response_out)
+{
+  return cnet_request_send("GET", url, NULL, NULL, 0,
+                             timeout_ms, response_out);
+}
+
+int CNET_CALL
+cnet_post(const char *url, const char *content_type, const void *body,
+          size_t body_size, int timeout_ms, cnet_response **response_out)
+{
+  return cnet_request_send("POST", url, content_type, body, body_size,
+                             timeout_ms, response_out);
+}
+
+int CNET_CALL
+cnet_response_status(const cnet_response *response)
+{
+  return response != NULL ? response->status : 0;
+}
+
+const void *CNET_CALL
+cnet_response_body(const cnet_response *response, size_t *size)
+{
+  if (size != NULL)
+    *size = response != NULL ? response->body_size : 0;
+  return response != NULL ? response->body : NULL;
+}
+
+const char *CNET_CALL
+cnet_response_header(const cnet_response *response, const char *name)
+{
+  return response != NULL ? cnet_headers_get(&response->headers, name) : NULL;
+}
+
+void CNET_CALL
+cnet_response_free(cnet_response *response)
+{
+  if (response == NULL)
+    return;
+  cnet_response_reset(response);
+  free(response);
+}
+
+const char *CNET_CALL
+cnet_request_method(const cnet_request *request)
+{
+  return request != NULL ? request->method : NULL;
+}
+
+const char *CNET_CALL
+cnet_request_target(const cnet_request *request)
+{
+  return request != NULL ? request->target : NULL;
+}
+
+const void *CNET_CALL
+cnet_request_body(const cnet_request *request, size_t *size)
+{
+  if (size != NULL)
+    *size = request != NULL ? request->body_size : 0;
+  return request != NULL ? request->body : NULL;
+}
+
+const char *CNET_CALL
+cnet_request_header(const cnet_request *request, const char *name)
+{
+  return request != NULL ? cnet_headers_get(&request->headers, name) : NULL;
+}
+
+int CNET_CALL
+cnet_response_set_status(cnet_response *response, int status)
+{
+  if (response == NULL || status < 200 || status > 599)
+    return CNET_ERROR;
+  response->status = status;
+  return CNET_OK;
+}
+
+int CNET_CALL
+cnet_response_set_header(cnet_response *response,
+                         const char *name, const char *value)
+{
+  if (response == NULL || !cnet_valid_header_name(name) ||
+    !cnet_valid_header_value(value) ||
+    cnet_ascii_case_equal(name, "Content-Length") ||
+    cnet_ascii_case_equal(name, "Transfer-Encoding") ||
+    cnet_ascii_case_equal(name, "Connection")) {
+    cnet_set_error("Invalid or reserved HTTP response header");
+    return CNET_ERROR;
+  }
+
+  return cnet_headers_add(&response->headers, name, value);
+}
+
+int CNET_CALL
+cnet_response_set_body(cnet_response *response, const void *body, size_t size)
+{
+  char *replacement;
+
+  if (response == NULL || (body == NULL && size != 0) ||
+    size > CNET_MAX_BODY_SIZE)
+    return CNET_ERROR;
+
+  replacement = (char *)malloc(size + 1);
+  if (replacement == NULL) {
+    cnet_set_error("Out of memory while setting HTTP response body");
+    return CNET_ERROR;
+  }
+  if (size != 0)
+    memcpy(replacement, body, size);
+  replacement[size] = '\0';
+
+  free(response->body);
+  response->body = replacement;
+  response->body_size = size;
+  return CNET_OK;
+}
+
+static int
+cnet_server_read_request(cnet_transport *transport, cnet_request *request,
+                         size_t maximum_body)
+{
+  cnet_reader reader;
+  cnet_buffer body = {0};
+  char line[CNET_MAX_HEADER_LINE];
+  size_t content_length = 0;
+  size_t header_bytes = 0;
+  int has_content_length = 0;
+  int chunked = 0;
+  int host_header_count = 0;
+  int result = CNET_ERROR;
+  char *method_end;
+  char *target_end;
+
+  memset(&reader, 0, sizeof(reader));
+  reader.transport = *transport;
+
