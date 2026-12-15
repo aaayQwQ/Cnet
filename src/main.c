@@ -1618,3 +1618,303 @@ cnet_server_read_request(cnet_transport *transport, cnet_request *request,
   memset(&reader, 0, sizeof(reader));
   reader.transport = *transport;
 
+  if (cnet_reader_read_line(&reader, line, sizeof(line)) != 1)
+    goto done;
+  header_bytes = strlen(line) + 2;
+  method_end = strchr(line, ' ');
+  if (method_end == NULL)
+    goto done;
+  *method_end++ = '\0';
+  target_end = strchr(method_end, ' ');
+  if (target_end == NULL)
+    goto done;
+  *target_end++ = '\0';
+
+  if (!cnet_method_valid(line) || *method_end == '\0' ||
+    strlen(method_end) >= sizeof(request->target) ||
+    strlen(target_end) >= sizeof(request->version) ||
+    (strcmp(target_end, "HTTP/1.1") != 0 &&
+         strcmp(target_end, "HTTP/1.0") != 0))
+    goto done;
+  strcpy(request->method, line);
+  strcpy(request->target, method_end);
+  strcpy(request->version, target_end);
+  {
+    const unsigned char *target_cursor =
+      (const unsigned char *)request->target;
+    while (*target_cursor != '\0') {
+      if (*target_cursor <= 0x20 || *target_cursor == 0x7f)
+        goto done;
+      target_cursor++;
+    }
+  }
+
+  for (;;) {
+    char *colon;
+    char *value;
+    size_t value_length;
+
+    if (cnet_reader_read_line(&reader, line, sizeof(line)) != 1)
+      goto done;
+    header_bytes += strlen(line) + 2;
+    if (header_bytes > CNET_MAX_HEADER_SIZE)
+      goto done;
+    if (line[0] == '\0')
+      break;
+
+    colon = strchr(line, ':');
+    if (colon == NULL)
+      goto done;
+    *colon = '\0';
+    if (!cnet_valid_header_name(line))
+      goto done;
+
+    value = colon + 1;
+    while (*value == ' ' || *value == '\t')
+      value++;
+    value_length = strlen(value);
+    while (value_length != 0 &&
+               (value[value_length - 1] == ' ' ||
+        value[value_length - 1] == '\t'))
+      value[--value_length] = '\0';
+    if (!cnet_valid_header_value(value))
+      goto done;
+
+    if (cnet_ascii_case_equal(line, "Host")) {
+      host_header_count++;
+      if (host_header_count != 1 || value[0] == '\0')
+        goto done;
+    } else if (cnet_ascii_case_equal(line, "Content-Length")) {
+      size_t parsed_length;
+      if (cnet_parse_size(value, &parsed_length) != CNET_OK ||
+        (has_content_length && content_length != parsed_length))
+        goto done;
+      content_length = parsed_length;
+      has_content_length = 1;
+    } else if (cnet_ascii_case_equal(line, "Transfer-Encoding")) {
+      if (chunked || !cnet_ascii_case_equal(value, "chunked"))
+        goto done;
+      chunked = 1;
+    }
+
+    if (cnet_headers_add(&request->headers, line, value) != CNET_OK)
+      goto done;
+  }
+
+  if ((chunked && has_content_length) || content_length > maximum_body ||
+    (strcmp(request->version, "HTTP/1.1") == 0 && host_header_count != 1))
+    goto done;
+
+  if ((has_content_length || chunked) &&
+    cnet_read_http_body(&reader, &body, content_length,
+      has_content_length, chunked, maximum_body, 0) != CNET_OK)
+    goto done;
+
+  if (body.data == NULL) {
+    body.data = (char *)calloc(1, 1);
+    if (body.data == NULL)
+      goto done;
+  }
+  request->body = body.data;
+  request->body_size = body.length;
+  body.data = NULL;
+  result = CNET_OK;
+
+done:
+  cnet_buffer_clear(&body);
+  if (result != CNET_OK)
+    cnet_set_error("Malformed or oversized HTTP request");
+  return result;
+}
+
+static const char *
+cnet_reason_phrase(int status)
+{
+  switch (status) {
+  case 200: return "OK";
+  case 201: return "Created";
+  case 202: return "Accepted";
+  case 204: return "No Content";
+  case 301: return "Moved Permanently";
+  case 302: return "Found";
+  case 304: return "Not Modified";
+  case 400: return "Bad Request";
+  case 401: return "Unauthorized";
+  case 403: return "Forbidden";
+  case 404: return "Not Found";
+  case 405: return "Method Not Allowed";
+  case 408: return "Request Timeout";
+  case 413: return "Content Too Large";
+  case 415: return "Unsupported Media Type";
+  case 429: return "Too Many Requests";
+  case 500: return "Internal Server Error";
+  case 501: return "Not Implemented";
+  case 502: return "Bad Gateway";
+  case 503: return "Service Unavailable";
+  case 504: return "Gateway Timeout";
+  default: return "Response";
+  }
+}
+
+static int
+cnet_server_send_response(cnet_transport *transport,
+                          const cnet_response *response, int head_request)
+{
+  cnet_buffer headers = {0};
+  char line[CNET_MAX_HEADER_LINE + 256];
+  size_t index;
+  int length;
+  size_t wire_body_size = (response->status == 204 ||
+                             response->status == 205 ||
+                             response->status == 304 || head_request) ?
+              0 : response->body_size;
+  size_t framing_length = response->status == 205 ? 0 : response->body_size;
+  int result = CNET_ERROR;
+
+  if (response->status == 204) {
+    length = snprintf(line, sizeof(line),
+      "HTTP/1.1 %d %s\r\n"
+      "Server: CNet/%s\r\n"
+      "Connection: close\r\n",
+      response->status, cnet_reason_phrase(response->status), CNET_VERSION);
+  } else {
+    length = snprintf(line, sizeof(line),
+      "HTTP/1.1 %d %s\r\n"
+      "Server: CNet/%s\r\n"
+      "Content-Length: %zu\r\n"
+      "Connection: close\r\n",
+      response->status, cnet_reason_phrase(response->status),
+      CNET_VERSION, framing_length);
+  }
+  if (length < 0 || (size_t)length >= sizeof(line) ||
+    cnet_buffer_append(&headers, line, (size_t)length,
+                           CNET_MAX_HEADER_SIZE) != CNET_OK)
+    goto done;
+
+  for (index = 0; index < response->headers.count; index++) {
+    const cnet_header_item *header = &response->headers.items[index];
+    length = snprintf(line, sizeof(line), "%s: %s\r\n",
+                          header->name, header->value);
+    if (length < 0 || (size_t)length >= sizeof(line) ||
+      cnet_buffer_append(&headers, line, (size_t)length,
+                               CNET_MAX_HEADER_SIZE) != CNET_OK)
+      goto done;
+  }
+
+  if (cnet_buffer_append(&headers, "\r\n", 2,
+                           CNET_MAX_HEADER_SIZE) != CNET_OK)
+    goto done;
+  if (cnet_transport_write(transport, headers.data, headers.length) != CNET_OK)
+    goto done;
+  if (wire_body_size != 0 &&
+    cnet_transport_write(transport, response->body,
+                             wire_body_size) != CNET_OK)
+    goto done;
+  result = CNET_OK;
+
+done:
+  cnet_buffer_clear(&headers);
+  return result;
+}
+
+static void
+cnet_server_worker_finished(cnet_server *server)
+{
+  cnet_mutex_lock(&server->worker_mutex);
+  if (server->active_workers != 0)
+    server->active_workers--;
+  if (server->active_workers == 0)
+    cnet_condition_broadcast(&server->worker_condition);
+  cnet_mutex_unlock(&server->worker_mutex);
+}
+
+static void
+cnet_handle_client(cnet_server *server, cnet_socket client)
+{
+  cnet_transport transport;
+  cnet_request request;
+  cnet_response *response = NULL;
+  SSL *ssl = NULL;
+
+  memset(&request, 0, sizeof(request));
+  transport.socket = client;
+  transport.ssl = NULL;
+  (void)cnet_socket_set_timeout(client, server->timeout_ms);
+
+  if (server->secure) {
+    ssl = SSL_new(server->tls_context);
+    if (ssl == NULL || cnet_ssl_attach(ssl, client) != CNET_OK ||
+      SSL_accept(ssl) != 1) {
+      if (ssl != NULL)
+        SSL_free(ssl);
+      cnet_close_socket(client);
+      return;
+    }
+    transport.ssl = ssl;
+  }
+
+  response = (cnet_response *)calloc(1, sizeof(*response));
+  if (response != NULL) {
+    response->status = 200;
+    if (cnet_server_read_request(&transport, &request,
+                                     server->max_body) == CNET_OK) {
+      if (server->handler(&request, response, server->userdata) != CNET_OK &&
+        response->status < 400)
+        response->status = 500;
+    } else {
+      response->status = 400;
+      (void)cnet_response_set_body(response, "Bad Request", 11);
+    }
+    (void)cnet_server_send_response(&transport, response,
+      strcmp(request.method, "HEAD") == 0);
+    cnet_response_free(response);
+  }
+
+  free(request.body);
+  cnet_headers_clear(&request.headers);
+  if (ssl != NULL) {
+    (void)SSL_shutdown(ssl);
+    SSL_free(ssl);
+  }
+  cnet_close_socket(client);
+}
+
+#ifdef _WIN32
+static CNET_THREAD_RETURN CNET_THREAD_CALL
+cnet_server_worker(void *argument)
+#else
+static CNET_THREAD_RETURN
+cnet_server_worker(void *argument)
+#endif
+{
+  cnet_worker_context *context = (cnet_worker_context *)argument;
+  cnet_server *server = context->server;
+  cnet_socket client = context->client;
+
+  free(context);
+  cnet_handle_client(server, client);
+  cnet_server_worker_finished(server);
+#ifdef _WIN32
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+static int
+cnet_server_start_worker(cnet_server *server, cnet_socket client)
+{
+  cnet_worker_context *context;
+
+  cnet_mutex_lock(&server->worker_mutex);
+  if (atomic_load(&server->stopping) ||
+    server->active_workers >= CNET_MAX_WORKERS) {
+    cnet_mutex_unlock(&server->worker_mutex);
+    return CNET_ERROR;
+  }
+  server->active_workers++;
+  cnet_mutex_unlock(&server->worker_mutex);
+
+  context = (cnet_worker_context *)malloc(sizeof(*context));
+  if (context == NULL) {
+    cnet_server_worker_finished(server);
