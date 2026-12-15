@@ -718,3 +718,543 @@ cnet_reader_read_line(cnet_reader *reader, char *line, size_t capacity)
       line[used - 1] = '\0';
       return 1;
     }
+
+    if (character == '\0' || used + 1 >= capacity)
+      return CNET_ERROR;
+
+    line[used++] = (char)character;
+  }
+}
+
+static int
+cnet_parse_size(const char *text, size_t *value)
+{
+  size_t result = 0;
+  const unsigned char *cursor = (const unsigned char *)text;
+
+  if (text == NULL || *text == '\0')
+    return CNET_ERROR;
+
+  while (*cursor != '\0') {
+    unsigned int digit;
+    if (*cursor < '0' || *cursor > '9')
+      return CNET_ERROR;
+    digit = (unsigned int)(*cursor - '0');
+    if (result > (SIZE_MAX - digit) / 10)
+      return CNET_ERROR;
+    result = result * 10 + digit;
+    cursor++;
+  }
+
+  *value = result;
+  return CNET_OK;
+}
+
+static int
+cnet_parse_chunk_size(const char *line, size_t *value)
+{
+  const char *cursor = line;
+  size_t result = 0;
+  size_t digits = 0;
+
+  while (*cursor != '\0' && *cursor != ';') {
+    unsigned int digit;
+    unsigned char character = (unsigned char)*cursor++;
+
+    if (character >= '0' && character <= '9')
+      digit = (unsigned int)(character - '0');
+    else if (character >= 'a' && character <= 'f')
+      digit = (unsigned int)(character - 'a' + 10);
+    else if (character >= 'A' && character <= 'F')
+      digit = (unsigned int)(character - 'A' + 10);
+    else
+      return CNET_ERROR;
+
+    if (result > (SIZE_MAX - digit) / 16)
+      return CNET_ERROR;
+    result = result * 16 + digit;
+    digits++;
+  }
+
+  if (digits == 0)
+    return CNET_ERROR;
+
+  *value = result;
+  return CNET_OK;
+}
+
+static int
+cnet_read_body_length(cnet_reader *reader, cnet_buffer *body,
+                       size_t content_length, size_t maximum)
+{
+  unsigned char block[8192];
+  size_t remaining = content_length;
+
+  if (content_length > maximum)
+    return CNET_ERROR;
+
+  while (remaining != 0) {
+    size_t amount = remaining < sizeof(block) ? remaining : sizeof(block);
+    if (cnet_reader_read_exact(reader, block, amount) != CNET_OK)
+      return CNET_ERROR;
+    if (cnet_buffer_append(body, block, amount, maximum) != CNET_OK)
+      return CNET_ERROR;
+    remaining -= amount;
+  }
+
+  return CNET_OK;
+}
+
+static int
+cnet_read_body_chunked(cnet_reader *reader, cnet_buffer *body, size_t maximum)
+{
+  char line[256];
+  size_t trailer_bytes = 0;
+
+  for (;;) {
+    size_t chunk_size;
+    char ending[2];
+
+    if (cnet_reader_read_line(reader, line, sizeof(line)) != 1 ||
+      cnet_parse_chunk_size(line, &chunk_size) != CNET_OK)
+      return CNET_ERROR;
+
+    if (chunk_size == 0) {
+      do {
+        if (cnet_reader_read_line(reader, line, sizeof(line)) != 1)
+          return CNET_ERROR;
+        trailer_bytes += strlen(line) + 2;
+        if (trailer_bytes > CNET_MAX_HEADER_SIZE)
+          return CNET_ERROR;
+      } while (line[0] != '\0');
+      return CNET_OK;
+    }
+
+    if (chunk_size > maximum - body->length)
+      return CNET_ERROR;
+
+    {
+      unsigned char block[8192];
+      size_t remaining = chunk_size;
+      while (remaining != 0) {
+        size_t amount = remaining < sizeof(block) ?
+                remaining : sizeof(block);
+        if (cnet_reader_read_exact(reader, block, amount) != CNET_OK ||
+          cnet_buffer_append(body, block, amount, maximum) != CNET_OK)
+          return CNET_ERROR;
+        remaining -= amount;
+      }
+    }
+
+    if (cnet_reader_read_exact(reader, ending, sizeof(ending)) != CNET_OK ||
+      ending[0] != '\r' || ending[1] != '\n')
+      return CNET_ERROR;
+  }
+}
+
+static int
+cnet_read_body_until_eof(cnet_reader *reader, cnet_buffer *body, size_t maximum)
+{
+  unsigned char block[8192];
+
+  for (;;) {
+    int received;
+
+    if (reader->offset < reader->length) {
+      size_t available = reader->length - reader->offset;
+      if (cnet_buffer_append(body, reader->data + reader->offset,
+                                   available, maximum) != CNET_OK)
+        return CNET_ERROR;
+      reader->offset = reader->length;
+    }
+
+    received = cnet_transport_read(&reader->transport, block, sizeof(block));
+    if (received == 0)
+      return CNET_OK;
+    if (received < 0)
+      return CNET_ERROR;
+    if (cnet_buffer_append(body, block, (size_t)received, maximum) != CNET_OK)
+      return CNET_ERROR;
+  }
+}
+
+static int
+cnet_parse_http_headers(cnet_reader *reader, int *status,
+            cnet_headers *headers, size_t *content_length,
+            int *has_content_length, int *chunked,
+            size_t *header_bytes, int is_response)
+{
+  char line[CNET_MAX_HEADER_LINE];
+  size_t total = 0;
+
+  if (cnet_reader_read_line(reader, line, sizeof(line)) != 1)
+    return CNET_ERROR;
+  total += strlen(line) + 2;
+
+  if (is_response) {
+    int parsed_status = 0;
+    if (sscanf(line, "HTTP/%*u.%*u %d", &parsed_status) != 1 ||
+      parsed_status < 100 || parsed_status > 599)
+      return CNET_ERROR;
+    *status = parsed_status;
+  } else {
+    /* The request line is parsed by the caller. */
+    (void)status;
+  }
+
+  for (;;) {
+    char *colon;
+    char *value;
+    size_t value_length;
+
+    if (cnet_reader_read_line(reader, line, sizeof(line)) != 1)
+      return CNET_ERROR;
+    total += strlen(line) + 2;
+    if (total > CNET_MAX_HEADER_SIZE)
+      return CNET_ERROR;
+    if (line[0] == '\0')
+      break;
+
+    colon = strchr(line, ':');
+    if (colon == NULL)
+      return CNET_ERROR;
+    *colon = '\0';
+    if (!cnet_valid_header_name(line))
+      return CNET_ERROR;
+
+    value = colon + 1;
+    while (*value == ' ' || *value == '\t')
+      value++;
+    value_length = strlen(value);
+    while (value_length != 0 &&
+               (value[value_length - 1] == ' ' ||
+        value[value_length - 1] == '\t'))
+      value[--value_length] = '\0';
+    if (!cnet_valid_header_value(value))
+      return CNET_ERROR;
+
+    if (cnet_ascii_case_equal(line, "Content-Length")) {
+      size_t parsed_length;
+      if (cnet_parse_size(value, &parsed_length) != CNET_OK)
+        return CNET_ERROR;
+      if (*has_content_length && *content_length != parsed_length)
+        return CNET_ERROR;
+      *content_length = parsed_length;
+      *has_content_length = 1;
+    } else if (cnet_ascii_case_equal(line, "Transfer-Encoding")) {
+      if (*chunked || !cnet_ascii_case_equal(value, "chunked"))
+        return CNET_ERROR;
+      *chunked = 1;
+    }
+
+    if (cnet_headers_add(headers, line, value) != CNET_OK)
+      return CNET_ERROR;
+  }
+
+  if (*chunked && *has_content_length)
+    return CNET_ERROR;
+
+  *header_bytes = total;
+  return CNET_OK;
+}
+
+static int
+cnet_read_http_body(cnet_reader *reader, cnet_buffer *body,
+          size_t content_length, int has_content_length,
+          int chunked, size_t maximum, int no_body)
+{
+  if (no_body)
+    return CNET_OK;
+  if (chunked)
+    return cnet_read_body_chunked(reader, body, maximum);
+  if (has_content_length)
+    return cnet_read_body_length(reader, body, content_length, maximum);
+  return cnet_read_body_until_eof(reader, body, maximum);
+}
+
+static void
+cnet_response_reset(cnet_response *response)
+{
+  free(response->body);
+  response->body = NULL;
+  response->body_size = 0;
+  cnet_headers_clear(&response->headers);
+}
+
+static int
+cnet_response_assign_body(cnet_response *response, cnet_buffer *body)
+{
+  if (body->data == NULL) {
+    body->data = (char *)calloc(1, 1);
+    if (body->data == NULL)
+      return CNET_ERROR;
+  }
+
+  response->body = body->data;
+  response->body_size = body->length;
+  body->data = NULL;
+  body->length = 0;
+  body->capacity = 0;
+  return CNET_OK;
+}
+
+static int
+cnet_valid_url_host(const char *host)
+{
+  const unsigned char *cursor = (const unsigned char *)host;
+  struct in6_addr ipv6;
+  int has_colon = 0;
+
+  while (*cursor != '\0') {
+    if (*cursor == ':')
+      has_colon = 1;
+    if (*cursor <= 0x20 || *cursor >= 0x7f || *cursor == '/' ||
+      *cursor == '?' || *cursor == '#' || *cursor == '@' ||
+      *cursor == '[' || *cursor == ']')
+      return 0;
+    if (!has_colon && !(isalnum(*cursor) || *cursor == '-' ||
+              *cursor == '.' || *cursor == '_'))
+      return 0;
+    cursor++;
+  }
+
+  if (has_colon && inet_pton(AF_INET6, host, &ipv6) != 1)
+    return 0;
+  return 1;
+}
+
+static int
+cnet_url_parse(const char *text, cnet_url *url)
+{
+  const char *authority;
+  const char *authority_end;
+  const char *host_start;
+  const char *host_end;
+  const char *cursor;
+  const char *path_start;
+  size_t host_length;
+  size_t target_length;
+  unsigned long port_number;
+  char port_text[8];
+
+  if (text == NULL || url == NULL || strlen(text) >= CNET_MAX_URL_SIZE)
+    return CNET_ERROR;
+
+  memset(url, 0, sizeof(*url));
+  if (strncmp(text, "http://", 7) == 0) {
+    url->secure = 0;
+    authority = text + 7;
+    strcpy(url->port, "80");
+  } else if (strncmp(text, "https://", 8) == 0) {
+    url->secure = 1;
+    authority = text + 8;
+    strcpy(url->port, "443");
+  } else {
+    cnet_set_error("URL scheme must be http or https");
+    return CNET_ERROR;
+  }
+
+  authority_end = authority + strcspn(authority, "/?#");
+  if (authority == authority_end || memchr(authority, '@',
+      (size_t)(authority_end - authority)) != NULL)
+    return CNET_ERROR;
+
+  if (*authority == '[') {
+    host_start = authority + 1;
+    host_end = memchr(host_start, ']', (size_t)(authority_end - host_start));
+    if (host_end == NULL)
+      return CNET_ERROR;
+    cursor = host_end + 1;
+    if (cursor < authority_end && *cursor != ':')
+      return CNET_ERROR;
+  } else {
+    host_start = authority;
+    host_end = authority_end;
+    cursor = memchr(host_start, ':', (size_t)(authority_end - host_start));
+    if (cursor != NULL)
+      host_end = cursor;
+    cursor = host_end;
+  }
+
+  host_length = (size_t)(host_end - host_start);
+  if (host_length == 0 || host_length >= sizeof(url->host))
+    return CNET_ERROR;
+  memcpy(url->host, host_start, host_length);
+  url->host[host_length] = '\0';
+
+  if (cursor < authority_end && *cursor == ':') {
+    const char *port_start = cursor + 1;
+    size_t port_length = (size_t)(authority_end - port_start);
+    char *end;
+
+    if (port_length == 0 || port_length >= sizeof(port_text))
+      return CNET_ERROR;
+    memcpy(port_text, port_start, port_length);
+    port_text[port_length] = '\0';
+    {
+      size_t port_index;
+      for (port_index = 0; port_index < port_length; port_index++) {
+        if (!isdigit((unsigned char)port_text[port_index]))
+          return CNET_ERROR;
+      }
+    }
+    errno = 0;
+    port_number = strtoul(port_text, &end, 10);
+    if (errno != 0 || *end != '\0' || port_number == 0 ||
+      port_number > 65535)
+      return CNET_ERROR;
+    (void)snprintf(url->port, sizeof(url->port), "%lu", port_number);
+  } else if (cursor != authority_end) {
+    return CNET_ERROR;
+  }
+
+  if (!cnet_valid_url_host(url->host))
+    return CNET_ERROR;
+
+  if (url->secure && strcmp(url->port, "443") != 0)
+    (void)snprintf(url->host_header, sizeof(url->host_header),
+                       "%s:%s", url->host, url->port);
+  else if (!url->secure && strcmp(url->port, "80") != 0)
+    (void)snprintf(url->host_header, sizeof(url->host_header),
+                       "%s:%s", url->host, url->port);
+  else
+    (void)snprintf(url->host_header, sizeof(url->host_header), "%s", url->host);
+
+  if (strchr(url->host, ':') != NULL) {
+    size_t host_header_length = strlen(url->host);
+    size_t port_length = strlen(url->port);
+    int include_port = (url->secure && strcmp(url->port, "443") != 0) ||
+                           (!url->secure && strcmp(url->port, "80") != 0);
+    size_t required = host_header_length + 2 +
+                          (include_port ? port_length + 1 : 0);
+
+    if (required >= sizeof(url->host_header))
+      return CNET_ERROR;
+    url->host_header[0] = '[';
+    memcpy(url->host_header + 1, url->host, host_header_length);
+    url->host_header[host_header_length + 1] = ']';
+    if (include_port) {
+      url->host_header[host_header_length + 2] = ':';
+      memcpy(url->host_header + host_header_length + 3,
+                   url->port, port_length);
+      url->host_header[required] = '\0';
+    } else {
+      url->host_header[required] = '\0';
+    }
+  }
+
+  path_start = authority_end;
+  if (*path_start == '\0' || *path_start == '#') {
+    strcpy(url->target, "/");
+  } else if (*path_start == '?') {
+    (void)snprintf(url->target, sizeof(url->target), "/%s", path_start);
+  } else {
+    target_length = strcspn(path_start, "#");
+    if (target_length >= sizeof(url->target))
+      return CNET_ERROR;
+    memcpy(url->target, path_start, target_length);
+    url->target[target_length] = '\0';
+  }
+
+  {
+    const unsigned char *target_cursor =
+      (const unsigned char *)url->target;
+    while (*target_cursor != '\0') {
+      if (*target_cursor <= 0x20 || *target_cursor == 0x7f)
+        return CNET_ERROR;
+      target_cursor++;
+    }
+  }
+  return CNET_OK;
+}
+
+static int
+cnet_ssl_attach(SSL *ssl, cnet_socket socket)
+{
+  /* OpenSSL's public SSL_set_fd API uses int even on Windows. */
+  if (SSL_set_fd(ssl, (int)(uintptr_t)socket) != 1) {
+    cnet_set_ssl_error("Cannot attach socket to TLS connection");
+    return CNET_ERROR;
+  }
+  return CNET_OK;
+}
+
+static int
+cnet_tls_client_create(cnet_socket socket, const char *host,
+                       int timeout_ms, SSL_CTX **context_out, SSL **ssl_out)
+{
+  SSL_CTX *context;
+  SSL *ssl;
+  struct in_addr ipv4;
+  struct in6_addr ipv6;
+  X509_VERIFY_PARAM *parameters;
+
+  (void)timeout_ms;
+  context = SSL_CTX_new(TLS_client_method());
+  if (context == NULL) {
+    cnet_set_ssl_error("Cannot create TLS client context");
+    return CNET_ERROR;
+  }
+
+  SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
+  SSL_CTX_set_verify(context, SSL_VERIFY_PEER, NULL);
+  if (SSL_CTX_set_default_verify_paths(context) != 1) {
+    cnet_set_ssl_error("Cannot load trusted CA certificates");
+    SSL_CTX_free(context);
+    return CNET_ERROR;
+  }
+
+  ssl = SSL_new(context);
+  if (ssl == NULL) {
+    cnet_set_ssl_error("Cannot create TLS session");
+    SSL_CTX_free(context);
+    return CNET_ERROR;
+  }
+
+  parameters = SSL_get0_param(ssl);
+  if (inet_pton(AF_INET, host, &ipv4) == 1 ||
+    inet_pton(AF_INET6, host, &ipv6) == 1) {
+    if (X509_VERIFY_PARAM_set1_ip_asc(parameters, host) != 1) {
+      cnet_set_ssl_error("Cannot configure TLS IP verification");
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return CNET_ERROR;
+    }
+  } else {
+    if (SSL_set_tlsext_host_name(ssl, host) != 1 ||
+      X509_VERIFY_PARAM_set1_host(parameters, host, 0) != 1) {
+      cnet_set_ssl_error("Cannot configure TLS hostname verification");
+      SSL_free(ssl);
+      SSL_CTX_free(context);
+      return CNET_ERROR;
+    }
+  }
+
+  if (cnet_ssl_attach(ssl, socket) != CNET_OK || SSL_connect(ssl) != 1) {
+    if (ERR_peek_error() != 0)
+      cnet_set_ssl_error("TLS handshake or certificate verification failed");
+    else
+      cnet_set_error("TLS handshake failed");
+    SSL_free(ssl);
+    SSL_CTX_free(context);
+    return CNET_ERROR;
+  }
+
+  *context_out = context;
+  *ssl_out = ssl;
+  return CNET_OK;
+}
+
+static int
+cnet_method_valid(const char *method)
+{
+  size_t length;
+  size_t index;
+
+  if (method == NULL)
+    return 0;
+  length = strlen(method);
+  if (length == 0 || length >= sizeof(((cnet_request *)0)->method))
+    return 0;
+  for (index = 0; index < length; index++) {
+    if (!cnet_is_token_char((unsigned char)method[index]))
