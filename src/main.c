@@ -8,7 +8,14 @@
  * Applications in other languages can call this library through their FFI.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32)
+# if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#  undef _WIN32_WINNT
+#  define _WIN32_WINNT 0x0600
+# endif
+#else
+# define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "cnet.h"
 
@@ -423,7 +430,7 @@ cnet_socket_set_blocking(cnet_socket socket, int blocking)
 {
 #ifdef _WIN32
   u_long mode = blocking ? 0UL : 1UL;
-  return ioctlsocket(socket, FIONBIO, &mode) == 0 ? CNET_OK : CNET_ERROR;
+  return ioctlsocket(socket, (long)FIONBIO, &mode) == 0 ? CNET_OK : CNET_ERROR;
 #else
   int flags = fcntl(socket, F_GETFL, 0);
 
@@ -1018,8 +1025,15 @@ cnet_valid_url_host(const char *host)
     cursor++;
   }
 
-  if (has_colon && inet_pton(AF_INET6, host, &ipv6) != 1)
-    return 0;
+  if (has_colon) {
+#ifdef _WIN32
+    if (InetPtonA(AF_INET6, host, &ipv6) != 1)
+      return 0;
+#else
+    if (inet_pton(AF_INET6, host, &ipv6) != 1)
+      return 0;
+#endif
+  }
   return 1;
 }
 
