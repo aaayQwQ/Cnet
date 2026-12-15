@@ -1918,3 +1918,283 @@ cnet_server_start_worker(cnet_server *server, cnet_socket client)
   context = (cnet_worker_context *)malloc(sizeof(*context));
   if (context == NULL) {
     cnet_server_worker_finished(server);
+    return CNET_ERROR;
+  }
+  context->server = server;
+  context->client = client;
+
+#ifdef _WIN32
+  {
+    HANDLE thread = CreateThread(NULL, 0, cnet_server_worker,
+                                     context, 0, NULL);
+    if (thread == NULL) {
+      free(context);
+      cnet_server_worker_finished(server);
+      cnet_set_error("Cannot create HTTP worker thread (Windows error %lu)",
+                           (unsigned long)GetLastError());
+      return CNET_ERROR;
+    }
+    CloseHandle(thread);
+  }
+#else
+  {
+    pthread_t thread;
+    int error = pthread_create(&thread, NULL, cnet_server_worker, context);
+    if (error != 0) {
+      free(context);
+      cnet_server_worker_finished(server);
+      cnet_set_error("Cannot create HTTP worker thread: %s", strerror(error));
+      return CNET_ERROR;
+    }
+    (void)pthread_detach(thread);
+  }
+#endif
+
+  return CNET_OK;
+}
+
+static void
+cnet_server_close_listener(cnet_server *server)
+{
+  if (!atomic_flag_test_and_set(&server->listener_closed)) {
+    (void)shutdown(server->listener,
+#ifdef _WIN32
+                       SD_BOTH
+#else
+                       SHUT_RDWR
+#endif
+    );
+    cnet_close_socket(server->listener);
+  }
+}
+
+cnet_server *CNET_CALL
+cnet_server_create(const char *host, unsigned short port, int timeout_ms,
+                   size_t max_body, cnet_handler handler, void *userdata)
+{
+  struct addrinfo hints;
+  struct addrinfo *addresses = NULL;
+  struct addrinfo *address;
+  char port_text[8];
+  cnet_socket listener = CNET_INVALID_SOCKET;
+  cnet_server *server = NULL;
+  int lookup_result;
+
+  cnet_error_buffer[0] = '\0';
+  if (handler == NULL) {
+    cnet_set_error("HTTP server callback is required");
+    return NULL;
+  }
+
+  (void)snprintf(port_text, sizeof(port_text), "%u", (unsigned int)port);
+  memset(&hints, 0, sizeof(hints));
+  hints.ai_family = AF_UNSPEC;
+  hints.ai_socktype = SOCK_STREAM;
+  hints.ai_protocol = IPPROTO_TCP;
+  hints.ai_flags = AI_PASSIVE;
+
+  lookup_result = getaddrinfo(host != NULL && *host != '\0' ? host : NULL,
+                port_text, &hints, &addresses);
+  if (lookup_result != 0) {
+    cnet_set_error("Cannot resolve server bind address");
+    return NULL;
+  }
+
+  for (address = addresses; address != NULL; address = address->ai_next) {
+    int reuse = 1;
+    listener = socket(address->ai_family, address->ai_socktype,
+                          address->ai_protocol);
+    if (listener == CNET_INVALID_SOCKET)
+      continue;
+    (void)setsockopt(listener, SOL_SOCKET, SO_REUSEADDR,
+                         (const char *)&reuse, (int)sizeof(reuse));
+    #ifdef _WIN32
+    if (bind(listener, address->ai_addr, (int)address->ai_addrlen) == 0 &&
+#else
+    if (bind(listener, address->ai_addr, address->ai_addrlen) == 0 &&
+#endif
+      listen(listener, CNET_LISTEN_BACKLOG) == 0)
+      break;
+    cnet_close_socket(listener);
+    listener = CNET_INVALID_SOCKET;
+  }
+  freeaddrinfo(addresses);
+
+  if (listener == CNET_INVALID_SOCKET) {
+    cnet_set_error("Cannot bind or listen on the requested address");
+    return NULL;
+  }
+
+  server = (cnet_server *)calloc(1, sizeof(*server));
+  if (server == NULL) {
+    cnet_close_socket(listener);
+    cnet_set_error("Out of memory while creating HTTP server");
+    return NULL;
+  }
+
+  server->listener = listener;
+  server->timeout_ms = timeout_ms > 0 ? timeout_ms : CNET_DEFAULT_TIMEOUT_MS;
+  server->max_body = max_body > 0 && max_body <= CNET_MAX_BODY_SIZE ?
+                       max_body : CNET_MAX_BODY_SIZE;
+  server->handler = handler;
+  server->userdata = userdata;
+  atomic_init(&server->stopping, 0);
+  atomic_init(&server->listen_started, 0);
+  atomic_flag_clear(&server->listener_closed);
+  cnet_mutex_init(&server->worker_mutex);
+  cnet_condition_init(&server->worker_condition);
+  return server;
+}
+
+int CNET_CALL
+cnet_server_enable_tls(cnet_server *server, const char *certificate_file,
+                       const char *private_key_file)
+{
+  SSL_CTX *context;
+
+  if (server == NULL || certificate_file == NULL || private_key_file == NULL ||
+    atomic_load(&server->listen_started))
+    return CNET_ERROR;
+
+  context = SSL_CTX_new(TLS_server_method());
+  if (context == NULL) {
+    cnet_set_ssl_error("Cannot create TLS server context");
+    return CNET_ERROR;
+  }
+
+  SSL_CTX_set_min_proto_version(context, TLS1_2_VERSION);
+  SSL_CTX_set_options(context, SSL_OP_NO_COMPRESSION);
+  if (SSL_CTX_use_certificate_chain_file(context, certificate_file) != 1 ||
+    SSL_CTX_use_PrivateKey_file(context, private_key_file,
+                  SSL_FILETYPE_PEM) != 1 ||
+    SSL_CTX_check_private_key(context) != 1) {
+    cnet_set_ssl_error("Invalid server certificate or private key");
+    SSL_CTX_free(context);
+    return CNET_ERROR;
+  }
+
+  if (server->tls_context != NULL)
+    SSL_CTX_free(server->tls_context);
+  server->tls_context = context;
+  server->secure = 1;
+  return CNET_OK;
+}
+
+int CNET_CALL
+cnet_server_listen(cnet_server *server)
+{
+  bool expected = false;
+
+  if (server == NULL ||
+    !atomic_compare_exchange_strong(&server->listen_started,
+                    &expected, 1)) {
+    cnet_set_error("HTTP server is invalid or already listening");
+    return CNET_ERROR;
+  }
+
+  while (!atomic_load(&server->stopping)) {
+    struct sockaddr_storage peer;
+#ifdef _WIN32
+    int peer_length = (int)sizeof(peer);
+#else
+    socklen_t peer_length = (socklen_t)sizeof(peer);
+#endif
+    cnet_socket client = accept(server->listener,
+                  (struct sockaddr *)&peer, &peer_length);
+    if (client == CNET_INVALID_SOCKET) {
+      if (atomic_load(&server->stopping))
+        break;
+#ifdef _WIN32
+      cnet_set_error("HTTP accept failed (Winsock error %d)", WSAGetLastError());
+#else
+      if (errno == EINTR)
+        continue;
+      cnet_set_error("HTTP accept failed: %s", strerror(errno));
+#endif
+      return CNET_ERROR;
+    }
+
+    if (atomic_load(&server->stopping) ||
+      cnet_server_start_worker(server, client) != CNET_OK) {
+      cnet_close_socket(client);
+    }
+  }
+
+  return CNET_OK;
+}
+
+void CNET_CALL
+cnet_server_stop(cnet_server *server)
+{
+  if (server == NULL)
+    return;
+  atomic_store(&server->stopping, 1);
+  cnet_server_close_listener(server);
+}
+
+void CNET_CALL
+cnet_server_free(cnet_server *server)
+{
+  if (server == NULL)
+    return;
+
+  cnet_server_stop(server);
+  cnet_mutex_lock(&server->worker_mutex);
+  while (server->active_workers != 0)
+    cnet_condition_wait(&server->worker_condition, &server->worker_mutex);
+  cnet_mutex_unlock(&server->worker_mutex);
+
+  if (server->tls_context != NULL)
+    SSL_CTX_free(server->tls_context);
+  cnet_condition_destroy(&server->worker_condition);
+  cnet_mutex_destroy(&server->worker_mutex);
+  free(server);
+}
+
+int CNET_CALL
+cnet_init(void)
+{
+#ifdef _WIN32
+  WSADATA winsock_data;
+  int result = WSAStartup(MAKEWORD(2, 2), &winsock_data);
+  if (result != 0) {
+    cnet_set_error("WSAStartup failed (Winsock error %d)", result);
+    return CNET_ERROR;
+  }
+#else
+  /* OpenSSL may write to a closed socket; suppress process-wide SIGPIPE. */
+  (void)signal(SIGPIPE, SIG_IGN);
+#endif
+
+  if (OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS |
+                         OPENSSL_INIT_LOAD_CRYPTO_STRINGS, NULL) != 1) {
+    cnet_set_ssl_error("OpenSSL initialization failed");
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return CNET_ERROR;
+  }
+
+  cnet_error_buffer[0] = '\0';
+  return CNET_OK;
+}
+
+void CNET_CALL
+cnet_cleanup(void)
+{
+#ifdef _WIN32
+  WSACleanup();
+#endif
+}
+
+const char *CNET_CALL
+cnet_version(void)
+{
+  return CNET_VERSION;
+}
+
+const char *CNET_CALL
+cnet_last_error(void)
+{
+  return cnet_error_buffer;
+}
