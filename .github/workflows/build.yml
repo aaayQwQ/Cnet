@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: cnet-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux-x64:
     name: Linux x64 / strict C17 / integration test
@@ -17,6 +21,9 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
 
       - name: Install OpenSSL development files
         run: |
@@ -61,6 +68,9 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
 
       - name: Install cross compiler and OpenSSL build tools
         run: |
