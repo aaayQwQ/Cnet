@@ -1,0 +1,114 @@
+name: CNet CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: Linux x64 / strict C17 / integration test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install OpenSSL development files
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc pkg-config libssl-dev
+
+      - name: Build shared library
+        run: |
+          mkdir -p dist
+          gcc -std=c17 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow \
+            -Wstrict-prototypes -Werror -fPIC -fvisibility=hidden \
+            -DCNET_BUILD_SHARED -Iinclude -shared src/main.c \
+            -o dist/libcnet.so $(pkg-config --cflags --libs openssl) -pthread
+
+      - name: Build and run HTTP integration test
+        run: |
+          gcc -std=c17 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow \
+            -Wstrict-prototypes -Werror -Iinclude tests/smoke.c src/main.c \
+            -o dist/cnet-smoke $(pkg-config --cflags --libs openssl) -pthread
+          timeout 20s dist/cnet-smoke
+
+      - name: Build and run local HTTPS integration test
+        run: |
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout dist/test-key.pem \
+            -out dist/test-cert.pem -days 1 -subj "/CN=127.0.0.1" \
+            -addext "subjectAltName=IP:127.0.0.1"
+          gcc -std=c17 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow \
+            -Wstrict-prototypes -Werror -Iinclude tests/tls.c src/main.c \
+            -o dist/cnet-tls-smoke $(pkg-config --cflags --libs openssl) -pthread
+          timeout 20s dist/cnet-tls-smoke dist/test-cert.pem dist/test-key.pem
+
+      - name: Upload Linux library
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnet-linux-x64
+          path: dist/libcnet.so
+          if-no-files-found: error
+
+  windows-x64:
+    name: Windows x64 / MinGW-w64 cross build
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install cross compiler and OpenSSL build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+            perl make git ca-certificates
+
+      - name: Select the POSIX MinGW compiler
+        run: |
+          mkdir -p "$RUNNER_TEMP/mingw-bin"
+          ln -s "$(command -v x86_64-w64-mingw32-gcc-posix)" \
+            "$RUNNER_TEMP/mingw-bin/x86_64-w64-mingw32-gcc"
+          ln -s "$(command -v x86_64-w64-mingw32-ar)" \
+            "$RUNNER_TEMP/mingw-bin/x86_64-w64-mingw32-ar"
+          ln -s "$(command -v x86_64-w64-mingw32-ranlib)" \
+            "$RUNNER_TEMP/mingw-bin/x86_64-w64-mingw32-ranlib"
+          echo "$RUNNER_TEMP/mingw-bin" >> "$GITHUB_PATH"
+
+      - name: Build pinned OpenSSL 3.3.3 static libraries
+        run: |
+          git clone --depth 1 --branch openssl-3.3.3 \
+            https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl"
+          cd "$RUNNER_TEMP/openssl"
+          ./Configure mingw64 no-shared no-tests \
+            --cross-compile-prefix=x86_64-w64-mingw32-
+          make -j2 build_libs
+          test -s libssl.a
+          test -s libcrypto.a
+
+      - name: Build Windows x64 DLL
+        run: |
+          mkdir -p dist
+          x86_64-w64-mingw32-gcc -std=c17 -O2 -Wall -Wextra -Wpedantic \
+            -Wconversion -Wshadow -Wstrict-prototypes -Werror \
+            -shared -static-libgcc -fvisibility=hidden -DCNET_BUILD_SHARED \
+            -Iinclude -I"$RUNNER_TEMP/openssl/include" src/main.c \
+            -L"$RUNNER_TEMP/openssl" -Wl,--no-undefined \
+            -Wl,--out-implib,dist/libcnet.dll.a \
+            -o dist/cnet.dll -lssl -lcrypto \
+            -lws2_32 -lcrypt32 -lgdi32 -ladvapi32 -luser32 -lbcrypt
+          x86_64-w64-mingw32-objdump -p dist/cnet.dll | grep -q 'cnet_request_send_ex'
+
+      - name: Upload Windows library
+        uses: actions/upload-artifact@v4
+        with:
+          name: cnet-windows-x64
+          path: |
+            dist/cnet.dll
+            dist/libcnet.dll.a
+          if-no-files-found: error
